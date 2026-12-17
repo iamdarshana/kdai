@@ -1,0 +1,59 @@
+name: Verify and deploy signed bundle
+
+on:
+  workflow_dispatch:
+    inputs:
+      bundle:
+        description: Path to a KDAI signed bundle committed to the repository
+        required: true
+        default: artifacts/release.bundle.json
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Verify bundle against repository trust and current CRLs
+        env:
+          BUNDLE_PATH: ${{ inputs.bundle }}
+        run: go run ./cmd/kdai verify --bundle "$BUNDLE_PATH" --ca-dir deploy/trust
+      - name: Configure cluster credentials
+        env:
+          KUBECONFIG_B64: ${{ secrets.KUBECONFIG_B64 }}
+        run: |
+          test -n "$KUBECONFIG_B64"
+          mkdir -p "$HOME/.kube"
+          echo "$KUBECONFIG_B64" | base64 -d > "$HOME/.kube/config"
+          chmod 600 "$HOME/.kube/config"
+      - name: Deploy verified workload or process encrypted Secret
+        env:
+          BUNDLE_PATH: ${{ inputs.bundle }}
+        run: |
+          kind="$(jq -r '.manifest.kind' "$BUNDLE_PATH")"
+          if [ "$kind" = "EncryptedSecret" ]; then
+            kubectl -n kdai-system port-forward svc/kdai-controller 18080:8080 >"$RUNNER_TEMP/kdai-port-forward.log" 2>&1 &
+            pf_pid=$!
+            trap 'kill "$pf_pid" 2>/dev/null || true' EXIT
+            for _ in $(seq 1 30); do
+              if curl --silent --fail http://127.0.0.1:18080/healthz >/dev/null; then break; fi
+              sleep 1
+            done
+            curl --fail --show-error --retry 3 --retry-connrefused \
+              -H 'Content-Type: application/json' \
+              --data-binary "@$BUNDLE_PATH" \
+              http://127.0.0.1:18080/v1/secrets
+          else
+            encoded_bundle="$(base64 -w0 "$BUNDLE_PATH")"
+            jq -c --arg bundle "$encoded_bundle" \
+              '.manifest | .metadata.annotations = ((.metadata.annotations // {}) + {"kdai.io/bundle":$bundle})' \
+              "$BUNDLE_PATH" > "$RUNNER_TEMP/verified.json"
+            kubectl apply -f "$RUNNER_TEMP/verified.json"
+          fi

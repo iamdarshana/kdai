@@ -1,0 +1,414 @@
+// kdai is the local command-line entry point for signing and verifying bundles.
+package main
+
+import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/hex"
+	"encoding/pem"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/iamdarshana/kdai/internal/bundle"
+	"github.com/iamdarshana/kdai/internal/keystore"
+	"github.com/iamdarshana/kdai/internal/pki"
+	"github.com/iamdarshana/kdai/internal/sig"
+)
+
+func main() {
+	if err := run(os.Args[1:]); err != nil {
+		fmt.Fprintln(os.Stderr, "kdai:", err)
+		os.Exit(1)
+	}
+}
+func run(args []string) error {
+	if len(args) == 0 {
+		return errors.New("usage: kdai demo-setup|pki-init|keygen|csr|issue|revoke|sign|verify [flags]")
+	}
+	switch args[0] {
+	case "demo-setup":
+		return demoSetup(args[1:])
+	case "pki-init":
+		return pkiInit(args[1:])
+	case "keygen":
+		return keygen(args[1:])
+	case "csr":
+		return csr(args[1:])
+	case "issue":
+		return issue(args[1:])
+	case "revoke":
+		return revoke(args[1:])
+	case "sign":
+		f := flag.NewFlagSet("sign", flag.ContinueOnError)
+		in := f.String("manifest", "", "input YAML")
+		certPath := f.String("cert", "", "signer certificate PEM")
+		keyPath := f.String("key", "", "sealed signer key")
+		out := f.String("out", "bundle.json", "output bundle")
+		if err := f.Parse(args[1:]); err != nil {
+			return err
+		}
+		if *in == "" || *certPath == "" || *keyPath == "" {
+			return errors.New("sign requires --manifest, --cert and --key")
+		}
+		fmt.Fprint(os.Stderr, "Key passphrase: ")
+		pass, err := readPassphrase()
+		if err != nil {
+			return err
+		}
+		defer keystore.Zero(pass)
+		key, err := keystore.Load(*keyPath, pass)
+		if err != nil {
+			return err
+		}
+		certBytes, err := os.ReadFile(*certPath)
+		if err != nil {
+			return err
+		}
+		block, _ := pem.Decode(certBytes)
+		if block == nil || block.Type != "CERTIFICATE" {
+			return errors.New("certificate file must contain a CERTIFICATE PEM block")
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			return err
+		}
+		yaml, err := os.ReadFile(*in)
+		if err != nil {
+			return err
+		}
+		data, err := bundle.Sign(yaml, cert, key, time.Now())
+		if err != nil {
+			return err
+		}
+		return writePrivate(*out, data)
+	case "verify":
+		f := flag.NewFlagSet("verify", flag.ContinueOnError)
+		in := f.String("bundle", "", "signed bundle JSON")
+		caDir := f.String("ca-dir", "", "PKI directory containing root/issuing certificates and CRLs")
+		if err := f.Parse(args[1:]); err != nil {
+			return err
+		}
+		if *in == "" || *caDir == "" {
+			return errors.New("verify requires --bundle and --ca-dir")
+		}
+		data, err := os.ReadFile(*in)
+		if err != nil {
+			return err
+		}
+		trust, err := (pki.Files{Dir: *caDir}).LoadTrust(time.Now())
+		if err != nil {
+			return err
+		}
+		_, cert, err := bundle.Verify(data, trust, time.Now())
+		if err != nil {
+			return err
+		}
+		fmt.Printf("verified signer=%s serial=%s\n", cert.Subject.CommonName, pki.SerialHex(cert))
+		return nil
+	default:
+		return errors.New("unknown command; use sign or verify")
+	}
+}
+
+func revoke(args []string) error {
+	f := flag.NewFlagSet("revoke", flag.ContinueOnError)
+	dir := f.String("ca-dir", ".kdai/ca", "CA state directory")
+	certPath := f.String("cert", "", "revoked certificate PEM")
+	rootPassPath := f.String("root-passphrase-file", "", "root CA key passphrase file")
+	issPassPath := f.String("issuing-passphrase-file", "", "issuing CA key passphrase file")
+	reason := f.Int("reason", 1, "X.509 CRL reason (default key compromise)")
+	if err := f.Parse(args); err != nil {
+		return err
+	}
+	if *certPath == "" || *rootPassPath == "" || *issPassPath == "" {
+		return errors.New("revoke requires --cert, --root-passphrase-file and --issuing-passphrase-file")
+	}
+	read := func(path string) ([]byte, error) {
+		b, e := os.ReadFile(path)
+		if e != nil {
+			return nil, e
+		}
+		return []byte(strings.TrimRight(string(b), "\r\n")), nil
+	}
+	root, err := read(*rootPassPath)
+	if err != nil {
+		return err
+	}
+	defer keystore.Zero(root)
+	iss, err := read(*issPassPath)
+	if err != nil {
+		return err
+	}
+	defer keystore.Zero(iss)
+	b, err := os.ReadFile(*certPath)
+	if err != nil {
+		return err
+	}
+	block, _ := pem.Decode(b)
+	if block == nil || block.Type != "CERTIFICATE" {
+		return errors.New("certificate must be PEM")
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return err
+	}
+	return (pki.Files{Dir: *dir}).Revoke(cert, *reason, root, iss, time.Now())
+}
+
+func pkiInit(args []string) error {
+	f := flag.NewFlagSet("pki-init", flag.ContinueOnError)
+	dir := f.String("dir", ".kdai/ca", "CA directory")
+	if err := f.Parse(args); err != nil {
+		return err
+	}
+	fmt.Fprint(os.Stderr, "Root CA passphrase: ")
+	root, err := readPassphrase()
+	if err != nil {
+		return err
+	}
+	defer keystore.Zero(root)
+	fmt.Fprint(os.Stderr, "Issuing CA passphrase: ")
+	iss, err := readPassphrase()
+	if err != nil {
+		return err
+	}
+	defer keystore.Zero(iss)
+	return (pki.Files{Dir: *dir}).Init(root, iss, keystore.Interactive(), time.Now())
+}
+
+// demoSetup creates isolated assessment/demo credentials and example bundles.
+// It must never be used as a production CA bootstrap.
+func demoSetup(args []string) error {
+	f := flag.NewFlagSet("demo-setup", flag.ContinueOnError)
+	root := f.String("dir", "demo-workspace", "output directory (must not exist or be empty)")
+	if err := f.Parse(args); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(*root, 0700); err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(*root)
+	if err != nil {
+		return err
+	}
+	if len(entries) > 0 {
+		return errors.New("demo output directory must be empty")
+	}
+	secret := make([]byte, 32)
+	if _, err = rand.Read(secret); err != nil {
+		return err
+	}
+	pass := []byte(hex.EncodeToString(secret))
+	sum := sha256.Sum256(secret)
+	keystore.Zero(secret)
+	if err = os.MkdirAll(*root+"/trust", 0700); err != nil {
+		return err
+	}
+	if err = os.MkdirAll(*root+"/identities/alice", 0700); err != nil {
+		return err
+	}
+	if err = writePrivate(*root+"/cluster-passphrase", pass); err != nil {
+		return err
+	}
+	ca := pki.Files{Dir: *root + "/pki"}
+	if err = ca.Init(pass, pass, keystore.Interactive(), time.Now()); err != nil {
+		return err
+	}
+	for _, name := range []string{"root.crt", "issuing.crt", "root.crl", "issuing.crl"} {
+		b, e := os.ReadFile(*root + "/pki/" + name)
+		if e != nil {
+			return e
+		}
+		if e = writePrivate(*root+"/trust/"+name, b); e != nil {
+			return e
+		}
+	}
+	clusterKey, err := sig.NewKey()
+	if err != nil {
+		return err
+	}
+	if err = keystore.Save(*root+"/cluster.key.kdai", clusterKey, pass, keystore.Interactive()); err != nil {
+		return err
+	}
+	clusterDER, clusterCert, err := ca.IssueCluster("kdai-cluster", clusterKey, pass, time.Now())
+	if err != nil {
+		return err
+	}
+	if err = writePrivate(*root+"/cluster.crt", pki.EncodeCertPEM(clusterDER)); err != nil {
+		return err
+	}
+	webhookKey, err := sig.NewKey()
+	if err != nil {
+		return err
+	}
+	if err = keystore.Save(*root+"/webhook.key.kdai", webhookKey, pass, keystore.Interactive()); err != nil {
+		return err
+	}
+	webDER, _, err := ca.IssueServer("kdai-webhook", []string{"kdai-webhook", "kdai-webhook.kdai-system", "kdai-webhook.kdai-system.svc", "kdai-webhook.kdai-system.svc.cluster.local"}, nil, webhookKey, pass, time.Now())
+	if err != nil {
+		return err
+	}
+	tlsKeyDER, err := x509.MarshalPKCS8PrivateKey(webhookKey)
+	if err != nil {
+		return err
+	}
+	if err = writePrivate(*root+"/webhook-tls.key", pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: tlsKeyDER})); err != nil {
+		return err
+	}
+	chain, err := os.ReadFile(*root + "/pki/issuing.crt")
+	if err != nil {
+		return err
+	}
+	if err = writePrivate(*root+"/webhook.crt", append(pki.EncodeCertPEM(webDER), chain...)); err != nil {
+		return err
+	}
+	if err = writePrivate(*root+"/webhook-ca.crt", mustRead(*root+"/trust/root.crt")); err != nil {
+		return err
+	}
+	devKey, err := sig.NewKey()
+	if err != nil {
+		return err
+	}
+	if err = keystore.Save(*root+"/identities/alice/alice.key.kdai", devKey, pass, keystore.Interactive()); err != nil {
+		return err
+	}
+	id := pki.Identity{CommonName: "alice", Email: "alice@example.test", Namespaces: []string{"demo"}, Kinds: []string{"ConfigMap", "EncryptedSecret"}}
+	csr, err := pki.CreateCSR(id, devKey)
+	if err != nil {
+		return err
+	}
+	certDER, devCert, err := ca.SignCSR(csr, pki.Identity{CommonName: id.CommonName, Email: id.Email, Namespaces: id.Namespaces, Kinds: id.Kinds, NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(365 * 24 * time.Hour)}, pass, time.Now())
+	if err != nil {
+		return err
+	}
+	if err = writePrivate(*root+"/identities/alice/alice.crt", pki.EncodeCertPEM(certDER)); err != nil {
+		return err
+	}
+	if err = writePrivate(*root+"/identities/alice/alice.csr", pki.EncodeCSRPEM(csr)); err != nil {
+		return err
+	}
+	config := []byte("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: kdai-demo\n  namespace: demo\ndata:\n  owner: alice\n")
+	configBundle, err := bundle.Sign(config, devCert, devKey, time.Now())
+	if err != nil {
+		return err
+	}
+	if err = writePrivate(*root+"/configmap.bundle.json", configBundle); err != nil {
+		return err
+	}
+	secretManifest := []byte("apiVersion: v1\nkind: Secret\nmetadata:\n  name: kdai-demo-secret\n  namespace: demo\ndata:\n  password: c2VjcmV0\n")
+	secretBundle, err := bundle.SignEncryptedSecret(secretManifest, clusterCert, devCert, devKey, hex.EncodeToString(sum[:16]), time.Now())
+	if err != nil {
+		return err
+	}
+	if err = writePrivate(*root+"/secret.bundle.json", secretBundle); err != nil {
+		return err
+	}
+	return nil
+}
+
+func mustRead(path string) []byte {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		panic(err)
+	}
+	return b
+}
+func keygen(args []string) error {
+	f := flag.NewFlagSet("keygen", flag.ContinueOnError)
+	keyPath := f.String("key", "developer.key.kdai", "sealed key output")
+	csrPath := f.String("csr", "developer.csr", "CSR output")
+	cn := f.String("cn", "", "identity common name")
+	email := f.String("email", "", "identity email")
+	ns := f.String("namespaces", "default", "requested namespaces, comma-separated")
+	kinds := f.String("kinds", "Deployment,ConfigMap,Service", "requested kinds, comma-separated")
+	if err := f.Parse(args); err != nil {
+		return err
+	}
+	if *cn == "" || *email == "" {
+		return errors.New("keygen requires --cn and --email")
+	}
+	fmt.Fprint(os.Stderr, "New key passphrase: ")
+	pass, err := readPassphrase()
+	if err != nil {
+		return err
+	}
+	defer keystore.Zero(pass)
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return err
+	}
+	if err = keystore.Save(*keyPath, key, pass, keystore.Interactive()); err != nil {
+		return err
+	}
+	csrDER, err := pki.CreateCSR(pki.Identity{CommonName: *cn, Email: *email, Namespaces: split(*ns), Kinds: split(*kinds)}, key)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(*csrPath, pki.EncodeCSRPEM(csrDER), 0600)
+}
+func csr(args []string) error { return keygen(args) }
+func issue(args []string) error {
+	f := flag.NewFlagSet("issue", flag.ContinueOnError)
+	dir := f.String("ca-dir", ".kdai/ca", "CA directory")
+	csrPath := f.String("csr", "", "CSR PEM")
+	out := f.String("out", "developer.crt", "certificate output")
+	cn := f.String("cn", "", "approved identity common name")
+	email := f.String("email", "", "approved identity email")
+	ns := f.String("namespaces", "default", "approved namespaces")
+	kinds := f.String("kinds", "Deployment,ConfigMap,Service", "approved Kubernetes kinds")
+	if err := f.Parse(args); err != nil {
+		return err
+	}
+	if *csrPath == "" || *cn == "" || *email == "" {
+		return errors.New("issue requires --csr, --cn and --email")
+	}
+	fmt.Fprint(os.Stderr, "Issuing CA passphrase: ")
+	pass, err := readPassphrase()
+	if err != nil {
+		return err
+	}
+	defer keystore.Zero(pass)
+	pemBytes, err := os.ReadFile(*csrPath)
+	if err != nil {
+		return err
+	}
+	block, _ := pem.Decode(pemBytes)
+	if block == nil || block.Type != "CERTIFICATE REQUEST" {
+		return errors.New("CSR must be CERTIFICATE REQUEST PEM")
+	}
+	der, _, err := (pki.Files{Dir: *dir}).SignCSR(block.Bytes, pki.Identity{CommonName: *cn, Email: *email, Namespaces: split(*ns), Kinds: split(*kinds), NotBefore: time.Now().Add(-5 * time.Minute), NotAfter: time.Now().Add(365 * 24 * time.Hour)}, pass, time.Now())
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(*out, pki.EncodeCertPEM(der), 0644)
+}
+func split(s string) []string {
+	var out []string
+	for _, v := range strings.Split(s, ",") {
+		v = strings.TrimSpace(v)
+		if v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+func readPassphrase() ([]byte, error) {
+	return io.ReadAll(os.Stdin)
+}
+func writePrivate(path string, b []byte) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	_, err = f.Write(b)
+	return err
+}

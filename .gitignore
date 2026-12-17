@@ -1,0 +1,17 @@
+bin/
+demo-workspace/
+dist/
+*.exe
+*.key
+*.key.kdai
+*.pass
+*.p12
+*.pfx
+*.passphrase
+*passphrase*
+.env
+.env.*
+!.env.example
+.kdai/
+.minikube/
+coverage.out

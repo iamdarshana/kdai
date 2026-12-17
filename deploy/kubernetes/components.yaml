@@ -1,0 +1,140 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: kdai-system
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: kdai-controller
+  namespace: kdai-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: kdai-secret-writer
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: kdai-secret-writer
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: kdai-secret-writer
+subjects:
+  - kind: ServiceAccount
+    name: kdai-controller
+    namespace: kdai-system
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kdai-controller
+  namespace: kdai-system
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: kdai-controller}
+  template:
+    metadata:
+      labels: {app: kdai-controller}
+    spec:
+      serviceAccountName: kdai-controller
+      containers:
+        - name: controller
+          image: ghcr.io/iamdarshana/kdai-controller:latest
+          imagePullPolicy: IfNotPresent
+          ports: [{name: http, containerPort: 8080}]
+          env:
+            - {name: KDAI_PKI_DIR, value: /etc/kdai/trust}
+            - {name: CLUSTER_CERT_FILE, value: /etc/kdai/cluster/cluster.crt}
+            - {name: CLUSTER_KEY_FILE, value: /etc/kdai/cluster/cluster.key.kdai}
+            - {name: CLUSTER_KEY_PASSPHRASE_FILE, value: /etc/kdai/cluster/passphrase}
+          volumeMounts:
+            - {name: trust, mountPath: /etc/kdai/trust, readOnly: true}
+            - {name: cluster-key, mountPath: /etc/kdai/cluster, readOnly: true}
+          readinessProbe:
+            httpGet: {path: /healthz, port: http}
+            initialDelaySeconds: 2
+      volumes:
+        - name: trust
+          secret: {secretName: kdai-trust}
+        - name: cluster-key
+          secret: {secretName: kdai-cluster-key}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kdai-controller
+  namespace: kdai-system
+spec:
+  selector: {app: kdai-controller}
+  ports: [{name: http, port: 8080, targetPort: http}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kdai-webhook
+  namespace: kdai-system
+spec:
+  replicas: 2
+  selector:
+    matchLabels: {app: kdai-webhook}
+  template:
+    metadata:
+      labels: {app: kdai-webhook}
+    spec:
+      containers:
+        - name: webhook
+          image: ghcr.io/iamdarshana/kdai-webhook:latest
+          imagePullPolicy: IfNotPresent
+          ports: [{name: https, containerPort: 8443}]
+          env: [{name: KDAI_PKI_DIR, value: /etc/kdai/trust}]
+          volumeMounts:
+            - {name: trust, mountPath: /etc/kdai/trust, readOnly: true}
+            - {name: tls, mountPath: /etc/kdai/tls, readOnly: true}
+      volumes:
+        - name: trust
+          secret: {secretName: kdai-trust}
+        - name: tls
+          secret: {secretName: kdai-webhook-tls}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kdai-webhook
+  namespace: kdai-system
+spec:
+  selector: {app: kdai-webhook}
+  ports: [{name: https, port: 443, targetPort: https}]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata:
+  name: kdai-validation
+webhooks:
+  - name: validate.kdai.io
+    admissionReviewVersions: ["v1"]
+    sideEffects: None
+    failurePolicy: Fail
+    matchPolicy: Equivalent
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values: [kdai-system]
+    clientConfig:
+      service: {namespace: kdai-system, name: kdai-webhook, path: /validate, port: 443}
+      caBundle: ""
+    rules:
+      - operations: ["CREATE", "UPDATE"]
+        apiGroups: ["", "apps", "batch"]
+        apiVersions: ["v1", "v1"]
+        resources: ["configmaps", "services", "secrets", "deployments", "statefulsets", "daemonsets", "jobs", "cronjobs"]
+        scope: "Namespaced"
+
