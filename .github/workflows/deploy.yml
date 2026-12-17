@@ -4,16 +4,21 @@ on:
   workflow_dispatch:
     inputs:
       bundle:
-        description: Path to a KDAI signed bundle committed to the repository
+        description: Path to a signed KDAI bundle committed to the repository
         required: true
         default: artifacts/release.bundle.json
 
 permissions:
   contents: read
 
+concurrency:
+  group: kdai-local-cluster-deploy
+  cancel-in-progress: false
+
 jobs:
   deploy:
-    runs-on: ubuntu-latest
+    # Local Minikube is only reachable from a runner on this PC.
+    runs-on: [self-hosted, Windows, X64]
     environment: production
     steps:
       - uses: actions/checkout@v4
@@ -21,39 +26,73 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
-      - name: Verify bundle against repository trust and current CRLs
-        env:
-          BUNDLE_PATH: ${{ inputs.bundle }}
-        run: go run ./cmd/kdai verify --bundle "$BUNDLE_PATH" --ca-dir deploy/trust
-      - name: Configure cluster credentials
-        env:
-          KUBECONFIG_B64: ${{ secrets.KUBECONFIG_B64 }}
+      - name: Check local cluster and Docker
+        shell: pwsh
         run: |
-          test -n "$KUBECONFIG_B64"
-          mkdir -p "$HOME/.kube"
-          echo "$KUBECONFIG_B64" | base64 -d > "$HOME/.kube/config"
-          chmod 600 "$HOME/.kube/config"
-      - name: Deploy verified workload or process encrypted Secret
+          docker version
+          minikube status
+          kubectl get nodes
+          if ($LASTEXITCODE -ne 0) { throw 'Local Kubernetes or Docker is unavailable' }
+      - name: Verify bundle against checked-in trust and current CRLs
+        shell: pwsh
         env:
           BUNDLE_PATH: ${{ inputs.bundle }}
         run: |
-          kind="$(jq -r '.manifest.kind' "$BUNDLE_PATH")"
-          if [ "$kind" = "EncryptedSecret" ]; then
-            kubectl -n kdai-system port-forward svc/kdai-controller 18080:8080 >"$RUNNER_TEMP/kdai-port-forward.log" 2>&1 &
-            pf_pid=$!
-            trap 'kill "$pf_pid" 2>/dev/null || true' EXIT
-            for _ in $(seq 1 30); do
-              if curl --silent --fail http://127.0.0.1:18080/healthz >/dev/null; then break; fi
-              sleep 1
-            done
-            curl --fail --show-error --retry 3 --retry-connrefused \
-              -H 'Content-Type: application/json' \
-              --data-binary "@$BUNDLE_PATH" \
-              http://127.0.0.1:18080/v1/secrets
-          else
-            encoded_bundle="$(base64 -w0 "$BUNDLE_PATH")"
-            jq -c --arg bundle "$encoded_bundle" \
-              '.manifest | .metadata.annotations = ((.metadata.annotations // {}) + {"kdai.io/bundle":$bundle})' \
-              "$BUNDLE_PATH" > "$RUNNER_TEMP/verified.json"
-            kubectl apply -f "$RUNNER_TEMP/verified.json"
-          fi
+          if (-not (Test-Path -LiteralPath $env:BUNDLE_PATH)) { throw "Bundle not found: $env:BUNDLE_PATH" }
+          go run ./cmd/kdai verify --bundle $env:BUNDLE_PATH --ca-dir deploy/trust
+          if ($LASTEXITCODE -ne 0) { throw 'Bundle verification failed' }
+      - name: Build and load local service images
+        shell: pwsh
+        env:
+          IMAGE_OWNER: ${{ github.repository_owner }}
+        run: |
+          $owner = $env:IMAGE_OWNER.ToLowerInvariant()
+          $webhook = "ghcr.io/$owner/kdai-webhook:latest"
+          $controller = "ghcr.io/$owner/kdai-controller:latest"
+          docker build -t $webhook -f Dockerfile.webhook .
+          if ($LASTEXITCODE -ne 0) { throw 'Webhook image build failed' }
+          docker build -t $controller -f Dockerfile.controller .
+          if ($LASTEXITCODE -ne 0) { throw 'Controller image build failed' }
+          minikube image load $webhook
+          if ($LASTEXITCODE -ne 0) { throw 'Webhook image load failed' }
+          minikube image load $controller
+          if ($LASTEXITCODE -ne 0) { throw 'Controller image load failed' }
+          kubectl -n kdai-system rollout restart deployment/kdai-webhook deployment/kdai-controller
+          if ($LASTEXITCODE -ne 0) { throw 'KDAI service restart failed' }
+          kubectl -n kdai-system rollout status deployment/kdai-webhook --timeout=120s
+          if ($LASTEXITCODE -ne 0) { throw 'Webhook did not become ready' }
+          kubectl -n kdai-system rollout status deployment/kdai-controller --timeout=120s
+          if ($LASTEXITCODE -ne 0) { throw 'Controller did not become ready' }
+      - name: Deploy workload or process encrypted Secret
+        shell: pwsh
+        env:
+          BUNDLE_PATH: ${{ inputs.bundle }}
+        run: |
+          $bundle = Get-Content -Raw -LiteralPath $env:BUNDLE_PATH | ConvertFrom-Json
+          if ($bundle.manifest.kind -eq 'EncryptedSecret') {
+            $stdout = Join-Path $env:RUNNER_TEMP 'kdai-port-forward.out'
+            $stderr = Join-Path $env:RUNNER_TEMP 'kdai-port-forward.err'
+            $forward = Start-Process -FilePath 'kubectl' -ArgumentList @('-n','kdai-system','port-forward','svc/kdai-controller','18080:8080') -PassThru -WindowStyle Hidden -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+            try {
+              $ready = $false
+              for ($i=0; $i -lt 30; $i++) {
+                try { Invoke-WebRequest -Uri 'http://127.0.0.1:18080/healthz' -TimeoutSec 2 | Out-Null; $ready=$true; break } catch { Start-Sleep -Seconds 1 }
+              }
+              if (-not $ready) { throw 'Controller port-forward did not become ready' }
+              Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:18080/v1/secrets' -ContentType 'application/json' -InFile $env:BUNDLE_PATH | ConvertTo-Json -Compress
+            } finally {
+              if (-not $forward.HasExited) { Stop-Process -Id $forward.Id -Force }
+            }
+          } else {
+            $bundleBytes = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $env:BUNDLE_PATH))
+            $annotations = @{}
+            if ($bundle.manifest.metadata.annotations) {
+              foreach ($property in $bundle.manifest.metadata.annotations.PSObject.Properties) { $annotations[$property.Name] = $property.Value }
+            }
+            $annotations['kdai.io/bundle'] = [Convert]::ToBase64String($bundleBytes)
+            $bundle.manifest.metadata | Add-Member -Force -NotePropertyName annotations -NotePropertyValue $annotations
+            $target = Join-Path $env:RUNNER_TEMP 'kdai-verified-object.json'
+            [IO.File]::WriteAllText($target,(ConvertTo-Json -InputObject $bundle.manifest -Depth 100 -Compress),[Text.UTF8Encoding]::new($false))
+            kubectl apply -f $target
+            if ($LASTEXITCODE -ne 0) { throw 'Kubernetes rejected the verified manifest' }
+          }
