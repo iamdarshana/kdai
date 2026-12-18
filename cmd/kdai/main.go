@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -31,7 +32,7 @@ func main() {
 }
 func run(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: kdai demo-setup|pki-init|keygen|csr|issue|revoke|sign|verify [flags]")
+		return errors.New("usage: kdai demo-setup|pki-init|keygen|csr|issue|rotate|revoke|sign|verify [flags]")
 	}
 	switch args[0] {
 	case "demo-setup":
@@ -44,6 +45,8 @@ func run(args []string) error {
 		return csr(args[1:])
 	case "issue":
 		return issue(args[1:])
+	case "rotate":
+		return rotate(args[1:])
 	case "revoke":
 		return revoke(args[1:])
 	case "sign":
@@ -128,6 +131,115 @@ func run(args []string) error {
 	default:
 		return errors.New("unknown command; use sign or verify")
 	}
+}
+
+// rotate replaces a developer key while retaining the CA-approved identity
+// and deployment policy. It writes the replacement key/certificate first and
+// revokes the old certificate only after those files are safely persisted.
+func rotate(args []string) error {
+	f := flag.NewFlagSet("rotate", flag.ContinueOnError)
+	dir := f.String("ca-dir", ".kdai/ca", "CA state directory")
+	oldCertPath := f.String("cert", "", "current developer certificate PEM")
+	keyOut := f.String("key-out", "developer.key.kdai", "replacement sealed private key output")
+	csrOut := f.String("csr-out", "developer.csr", "replacement CSR output")
+	certOut := f.String("cert-out", "developer.crt", "replacement certificate output")
+	keyPassPath := f.String("key-passphrase-file", "", "new private-key passphrase file")
+	rootPassPath := f.String("root-passphrase-file", "", "root CA passphrase file")
+	issPassPath := f.String("issuing-passphrase-file", "", "issuing CA passphrase file")
+	if err := f.Parse(args); err != nil {
+		return err
+	}
+	if *oldCertPath == "" || *keyPassPath == "" || *rootPassPath == "" || *issPassPath == "" {
+		return errors.New("rotate requires --cert and passphrase files for the replacement key, root CA, and issuing CA")
+	}
+	paths := []*string{keyOut, csrOut, certOut}
+	seen := map[string]bool{}
+	for _, path := range paths {
+		abs, err := filepath.Abs(*path)
+		if err != nil {
+			return err
+		}
+		if seen[strings.ToLower(abs)] {
+			return errors.New("rotation output paths must be distinct")
+		}
+		seen[strings.ToLower(abs)] = true
+		if _, err := os.Stat(*path); err == nil {
+			return fmt.Errorf("refusing to overwrite rotation output %s", *path)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if _, err := os.Stat(filepath.Dir(abs)); err != nil {
+			return fmt.Errorf("rotation output directory %s: %w", filepath.Dir(abs), err)
+		}
+	}
+	oldCert, err := readCertificate(*oldCertPath)
+	if err != nil {
+		return err
+	}
+	policy, err := pki.ParsePolicy(oldCert)
+	if err != nil {
+		return err
+	}
+	if len(oldCert.EmailAddresses) != 1 {
+		return errors.New("current certificate must contain exactly one email identity")
+	}
+	id := pki.Identity{CommonName: oldCert.Subject.CommonName, Email: oldCert.EmailAddresses[0], Namespaces: policy.Namespaces, Kinds: policy.Kinds}
+	newPass, err := readPassphraseFile(*keyPassPath, "New key passphrase: ")
+	if err != nil {
+		return err
+	}
+	defer keystore.Zero(newPass)
+	rootPass, err := readPassphraseFile(*rootPassPath, "Root CA passphrase: ")
+	if err != nil {
+		return err
+	}
+	defer keystore.Zero(rootPass)
+	issPass, err := readPassphraseFile(*issPassPath, "Issuing CA passphrase: ")
+	if err != nil {
+		return err
+	}
+	defer keystore.Zero(issPass)
+	newKey, err := sig.NewKey()
+	if err != nil {
+		return err
+	}
+	csrDER, err := pki.CreateCSR(id, newKey)
+	if err != nil {
+		return err
+	}
+	if err = keystore.Save(*keyOut, newKey, newPass, keystore.Interactive()); err != nil {
+		return err
+	}
+	cleanup := func() {
+		_ = os.Remove(*keyOut)
+		_ = os.Remove(*csrOut)
+		_ = os.Remove(*certOut)
+	}
+	if err = writePrivate(*csrOut, pki.EncodeCSRPEM(csrDER)); err != nil {
+		cleanup()
+		return err
+	}
+	ca := pki.Files{Dir: *dir}
+	certDER, replacement, err := ca.PrepareDeveloperRotation(oldCert, csrDER, issPass, time.Now())
+	if err != nil {
+		cleanup()
+		return err
+	}
+	if err = writePrivate(*certOut, pki.EncodeCertPEM(certDER)); err != nil {
+		// The new certificate is already in CA state. Revoke it so a failed
+		// local write does not leave an inaccessible active credential behind.
+		revokeErr := ca.Revoke(replacement, 4, rootPass, issPass, time.Now())
+		cleanup()
+		if revokeErr != nil {
+			return fmt.Errorf("write replacement certificate: %w; cleanup revocation also failed, so the replacement may remain active: %v", err, revokeErr)
+		}
+		return fmt.Errorf("write replacement certificate (replacement certificate revoked): %w", err)
+	}
+	if err = ca.Revoke(oldCert, 4, rootPass, issPass, time.Now()); err != nil {
+		return fmt.Errorf("replacement key and certificate were saved, but old-certificate revocation failed; both certificates may remain valid: %w", err)
+	}
+	fmt.Printf("rotated signer=%s old-serial=%s new-serial=%s\n", replacement.Subject.CommonName, pki.SerialHex(oldCert), pki.SerialHex(replacement))
+	return nil
 }
 
 func revoke(args []string) error {

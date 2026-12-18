@@ -253,6 +253,103 @@ func (f Files) SignCSR(csrDER []byte, approved Identity, issuingPass []byte, now
 	return f.issueLeaf(pub, approved, PurposeDeveloper, issuingPass, now)
 }
 
+// PrepareDeveloperRotation issues a replacement certificate for the identity
+// and policy in oldCert, but leaves oldCert valid. The caller must persist the
+// replacement key and certificate before revoking oldCert. This order avoids
+// locking the identity out if key generation, issuance, or local file writes
+// fail. During the short rotation window both certificates are valid.
+func (f Files) PrepareDeveloperRotation(oldCert *x509.Certificate, csrDER, issuingPass []byte, now time.Time) ([]byte, *x509.Certificate, error) {
+	if oldCert == nil {
+		return nil, nil, errors.New("old developer certificate is required")
+	}
+	trust, err := f.LoadTrust(now)
+	if err != nil {
+		return nil, nil, err
+	}
+	if crlRevokes(trust.RootCRL, trust.Issuing.SerialNumber) {
+		return nil, nil, errors.New("issuing CA is revoked")
+	}
+	if _, err := oldCert.Verify(x509.VerifyOptions{
+		Roots: trust.RootPool, Intermediates: certPool(trust.Issuing), CurrentTime: now,
+		KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageCodeSigning},
+	}); err != nil {
+		return nil, nil, fmt.Errorf("old developer certificate is not currently trusted: %w", err)
+	}
+	if err := oldCert.CheckSignatureFrom(trust.Issuing); err != nil {
+		return nil, nil, errors.New("old certificate was not issued by this issuing CA")
+	}
+	if purpose, err := Purpose(oldCert); err != nil || purpose != PurposeDeveloper {
+		return nil, nil, errors.New("old certificate is not a KDAI developer identity")
+	}
+	if oldCert.KeyUsage&x509.KeyUsageDigitalSignature == 0 || len(oldCert.EmailAddresses) != 1 {
+		return nil, nil, errors.New("old certificate is missing developer signing identity fields")
+	}
+	if crlRevokes(trust.IssuingCRL, oldCert.SerialNumber) {
+		return nil, nil, errors.New("old developer certificate is already revoked")
+	}
+	policy, err := ParsePolicy(oldCert)
+	if err != nil {
+		return nil, nil, err
+	}
+	st, err := f.readState()
+	if err != nil {
+		return nil, nil, err
+	}
+	oldSerial := SerialHex(oldCert)
+	foundActive := false
+	for _, rec := range st.Issued {
+		if rec.Serial == oldSerial && rec.Purpose == PurposeDeveloper && rec.Subject == oldCert.Subject.CommonName && !revoked(st, oldSerial) {
+			foundActive = true
+			break
+		}
+	}
+	if !foundActive {
+		return nil, nil, errors.New("old certificate is not an active developer certificate in this CA state")
+	}
+	csr, err := x509.ParseCertificateRequest(csrDER)
+	if err != nil {
+		return nil, nil, fmt.Errorf("parse replacement CSR: %w", err)
+	}
+	if err := csr.CheckSignature(); err != nil {
+		return nil, nil, fmt.Errorf("replacement CSR signature: %w", err)
+	}
+	if csr.Subject.CommonName != oldCert.Subject.CommonName || len(csr.EmailAddresses) != 1 || csr.EmailAddresses[0] != oldCert.EmailAddresses[0] {
+		return nil, nil, errors.New("replacement CSR must retain the old certificate identity")
+	}
+	newPub, ok := csr.PublicKey.(*ecdsa.PublicKey)
+	oldPub, oldOK := oldCert.PublicKey.(*ecdsa.PublicKey)
+	if !ok || newPub.Curve == nil || newPub.Curve.Params().Name != "P-256" || !oldOK || newPub.Equal(oldPub) {
+		return nil, nil, errors.New("replacement CSR must use a new ECDSA P-256 key")
+	}
+	id := Identity{
+		CommonName: oldCert.Subject.CommonName,
+		Email:      oldCert.EmailAddresses[0],
+		Namespaces: append([]string(nil), policy.Namespaces...),
+		Kinds:      append([]string(nil), policy.Kinds...),
+		NotBefore:  now.Add(-5 * time.Minute),
+		NotAfter:   now.Add(365 * 24 * time.Hour),
+	}
+	return f.issueLeafReplacing(newPub, id, PurposeDeveloper, issuingPass, now, oldSerial)
+}
+
+func certPool(cert *x509.Certificate) *x509.CertPool {
+	p := x509.NewCertPool()
+	p.AddCert(cert)
+	return p
+}
+
+func crlRevokes(crl *x509.RevocationList, serial *big.Int) bool {
+	if crl == nil || serial == nil {
+		return true
+	}
+	for _, entry := range crl.RevokedCertificateEntries {
+		if entry.SerialNumber.Cmp(serial) == 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // IssueCluster issues the certificate whose public key receives hybrid-encrypted secrets.
 func (f Files) IssueCluster(commonName string, key *ecdsa.PrivateKey, issuingPass []byte, now time.Time) ([]byte, *x509.Certificate, error) {
 	id := Identity{
@@ -313,6 +410,10 @@ func (f Files) IssueServer(commonName string, dnsNames []string, ips []net.IP, k
 }
 
 func (f Files) issueLeaf(pub *ecdsa.PublicKey, id Identity, purpose string, issuingPass []byte, now time.Time) ([]byte, *x509.Certificate, error) {
+	return f.issueLeafReplacing(pub, id, purpose, issuingPass, now, "")
+}
+
+func (f Files) issueLeafReplacing(pub *ecdsa.PublicKey, id Identity, purpose string, issuingPass []byte, now time.Time, replaceSerial string) ([]byte, *x509.Certificate, error) {
 	if purpose == PurposeDeveloper {
 		if err := validateIdentity(id, true); err != nil {
 			return nil, nil, err
@@ -343,7 +444,7 @@ func (f Files) issueLeaf(pub *ecdsa.PublicKey, id Identity, purpose string, issu
 	}
 	if purpose == PurposeDeveloper {
 		for _, rec := range st.Issued {
-			if rec.Subject == id.CommonName && rec.Purpose == PurposeDeveloper && !revoked(st, rec.Serial) {
+			if rec.Subject == id.CommonName && rec.Purpose == PurposeDeveloper && rec.Serial != replaceSerial && !revoked(st, rec.Serial) {
 				return nil, nil, fmt.Errorf("an unrevoked developer certificate already exists for %q", id.CommonName)
 			}
 		}

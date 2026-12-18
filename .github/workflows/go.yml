@@ -10,25 +10,43 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
           cache: true
+      - name: Check Go formatting
+        run: |
+          unformatted="$(gofmt -l $(git ls-files '*.go'))"
+          if [ -n "$unformatted" ]; then
+            echo "These Go files need gofmt:"
+            echo "$unformatted"
+            exit 1
+          fi
       - run: go vet ./...
-      - run: go test ./...
+      - name: Run security and unit tests with coverage
+        run: go test -coverprofile=coverage.out ./...
       - run: go test -race ./...
+      - name: Report package coverage
+        run: go tool cover -func=coverage.out
       - name: Build binaries
         run: |
           mkdir -p dist
           GOOS=linux GOARCH=amd64 go build -o dist/kdai-linux-amd64 ./cmd/kdai
+          GOOS=linux GOARCH=amd64 go build -o dist/kdai-webhook-linux-amd64 ./cmd/kdai-webhook
+          GOOS=linux GOARCH=amd64 go build -o dist/kdai-controller-linux-amd64 ./cmd/kdai-controller
           GOOS=windows GOARCH=amd64 go build -o dist/kdai-windows-amd64.exe ./cmd/kdai
           GOOS=darwin GOARCH=arm64 go build -o dist/kdai-darwin-arm64 ./cmd/kdai
       - uses: actions/upload-artifact@v4
         with:
           name: kdai-binaries
           path: dist/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: test-coverage
+          path: coverage.out
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
