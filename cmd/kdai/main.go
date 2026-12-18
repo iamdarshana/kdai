@@ -51,6 +51,9 @@ func run(args []string) error {
 		in := f.String("manifest", "", "input YAML")
 		certPath := f.String("cert", "", "signer certificate PEM")
 		keyPath := f.String("key", "", "sealed signer key")
+		passPath := f.String("passphrase-file", "", "key passphrase file")
+		recipientPath := f.String("recipient-cert", "", "cluster certificate to encrypt Secret data for")
+		nonce := f.String("nonce", "", "payload nonce for Secret encryption (generated when omitted)")
 		out := f.String("out", "bundle.json", "output bundle")
 		if err := f.Parse(args[1:]); err != nil {
 			return err
@@ -58,8 +61,7 @@ func run(args []string) error {
 		if *in == "" || *certPath == "" || *keyPath == "" {
 			return errors.New("sign requires --manifest, --cert and --key")
 		}
-		fmt.Fprint(os.Stderr, "Key passphrase: ")
-		pass, err := readPassphrase()
+		pass, err := readPassphraseFile(*passPath, "Key passphrase: ")
 		if err != nil {
 			return err
 		}
@@ -68,15 +70,7 @@ func run(args []string) error {
 		if err != nil {
 			return err
 		}
-		certBytes, err := os.ReadFile(*certPath)
-		if err != nil {
-			return err
-		}
-		block, _ := pem.Decode(certBytes)
-		if block == nil || block.Type != "CERTIFICATE" {
-			return errors.New("certificate file must contain a CERTIFICATE PEM block")
-		}
-		cert, err := x509.ParseCertificate(block.Bytes)
+		cert, err := readCertificate(*certPath)
 		if err != nil {
 			return err
 		}
@@ -84,7 +78,25 @@ func run(args []string) error {
 		if err != nil {
 			return err
 		}
-		data, err := bundle.Sign(yaml, cert, key, time.Now())
+		var data []byte
+		if *recipientPath != "" {
+			recipient, e := readCertificate(*recipientPath)
+			if e != nil {
+				return e
+			}
+			payloadNonce := *nonce
+			if payloadNonce == "" {
+				random := make([]byte, 16)
+				if _, e = rand.Read(random); e != nil {
+					return e
+				}
+				payloadNonce = hex.EncodeToString(random)
+				keystore.Zero(random)
+			}
+			data, err = bundle.SignEncryptedSecret(yaml, recipient, cert, key, payloadNonce, time.Now())
+		} else {
+			data, err = bundle.Sign(yaml, cert, key, time.Now())
+		}
 		if err != nil {
 			return err
 		}
@@ -329,14 +341,14 @@ func keygen(args []string) error {
 	email := f.String("email", "", "identity email")
 	ns := f.String("namespaces", "default", "requested namespaces, comma-separated")
 	kinds := f.String("kinds", "Deployment,ConfigMap,Service", "requested kinds, comma-separated")
+	passPath := f.String("passphrase-file", "", "key passphrase file")
 	if err := f.Parse(args); err != nil {
 		return err
 	}
 	if *cn == "" || *email == "" {
 		return errors.New("keygen requires --cn and --email")
 	}
-	fmt.Fprint(os.Stderr, "New key passphrase: ")
-	pass, err := readPassphrase()
+	pass, err := readPassphraseFile(*passPath, "New key passphrase: ")
 	if err != nil {
 		return err
 	}
@@ -364,14 +376,14 @@ func issue(args []string) error {
 	email := f.String("email", "", "approved identity email")
 	ns := f.String("namespaces", "default", "approved namespaces")
 	kinds := f.String("kinds", "Deployment,ConfigMap,Service", "approved Kubernetes kinds")
+	passPath := f.String("passphrase-file", "", "issuing CA passphrase file")
 	if err := f.Parse(args); err != nil {
 		return err
 	}
 	if *csrPath == "" || *cn == "" || *email == "" {
 		return errors.New("issue requires --csr, --cn and --email")
 	}
-	fmt.Fprint(os.Stderr, "Issuing CA passphrase: ")
-	pass, err := readPassphrase()
+	pass, err := readPassphraseFile(*passPath, "Issuing CA passphrase: ")
 	if err != nil {
 		return err
 	}
@@ -402,6 +414,30 @@ func split(s string) []string {
 }
 func readPassphrase() ([]byte, error) {
 	return io.ReadAll(os.Stdin)
+}
+
+func readPassphraseFile(path, prompt string) ([]byte, error) {
+	if path == "" {
+		fmt.Fprint(os.Stderr, prompt)
+		return readPassphrase()
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return []byte(strings.TrimRight(string(b), "\r\n")), nil
+}
+
+func readCertificate(path string) (*x509.Certificate, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	block, _ := pem.Decode(b)
+	if block == nil || block.Type != "CERTIFICATE" {
+		return nil, errors.New("certificate file must contain a CERTIFICATE PEM block")
+	}
+	return x509.ParseCertificate(block.Bytes)
 }
 func writePrivate(path string, b []byte) error {
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)

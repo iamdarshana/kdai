@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "manifest": {
+    "apiVersion": "v1",
+    "data": {
+      "signed-by": "bob",
+      "workflow": "github-actions"
+    },
+    "kind": "ConfigMap",
+    "metadata": {
+      "name": "github-workflow-demo",
+      "namespace": "demo"
+    }
+  },
+  "certificate": "MIICVjCCAfugAwIBAgIQczCz4Gwvzc0+n/tVHkvWDzAKBggqhkjOPQQDAjApMQ0wCwYDVQQKEwRLREFJMRgwFgYDVQQDEw9LREFJIElzc3VpbmcgQ0EwHhcNMjYxMjE4MDc0NTQyWhcNMjcxMjE4MDc1MDQyWjAyMQ0wCwYDVQQKEwRLREFJMRMwEQYDVQQLEwpkZXZlbG9wZXJzMQwwCgYDVQQDEwNib2IwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAATawVA7eLc7qgqISCtcFfanMvVx1A56PnLypV2AtCWB+7H3F+cLVAaEqBfFPa2gPuAbkU/XXbbTh02auZNDjuZFo4H7MIH4MA4GA1UdDwEB/wQEAwIHgDATBgNVHSUEDDAKBggrBgEFBQcDAzAMBgNVHRMBAf8EAjAAMB0GA1UdDgQWBBQq02FySnw3MyRU8PgOFpufutyiyTAfBgNVHSMEGDAWgBSYL5ji62prnUT0Svlmk+MPgdfT0jAbBgNVHREEFDASgRBib2JAZXhhbXBsZS50ZXN0ME0GCisGAQQBg7IDAQEEP3sibmFtZXNwYWNlcyI6WyJkZW1vIl0sImtpbmRzIjpbIkNvbmZpZ01hcCIsIkVuY3J5cHRlZFNlY3JldCJdfTAXBgorBgEEAYOyAwECBAlkZXZlbG9wZXIwCgYIKoZIzj0EAwIDSQAwRgIhAIIudBJXdux3VTghW0BjBxUqZwPAM7X42rJE4cwSPXXpAiEAw71+rMiSVG+z0JNK1BO6pqmcSwH/SAOoxW7v+TMqtbc=",
+  "signature": "MEYCIQDOu3MpgtQj+9iF+TpMWpmlGTznR6fGh2wDP6rbzo48PwIhAPFglZDrYdxk+JVCFodbKkYKEGIkk2FM47h/4Uk7PuSx",
+  "algorithm": "ECDSA-P256-SHA256",
+  "created": "2026-12-18T07:50:42.7330097Z"
+}
